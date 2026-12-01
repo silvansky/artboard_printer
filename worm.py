@@ -19,6 +19,7 @@ import sys
 import termios
 import time
 import tty
+from typing import TextIO
 import unicodedata
 
 from artboard_print import (
@@ -31,7 +32,8 @@ MIN_RUN = 5
 MAX_RUN = 12
 LIGHT = Cell(BLOCK, (192, 192, 192), 1)
 TRAIL = Cell(BLOCK, (80, 80, 80), 1)
-DIRECTIONS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+DIRECTION_NAMES = {(1, 0): "right", (-1, 0): "left", (0, 1): "down", (0, -1): "up"}
+DIRECTIONS = tuple(DIRECTION_NAMES)
 ARROW = re.compile(rb"\x1b(?:\[|O)([ABCD])")
 ARROW_DIRECTIONS = {b"A": (0, -1), b"B": (0, 1), b"C": (1, 0), b"D": (-1, 0)}
 OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -64,9 +66,13 @@ def initial_body(start: Pos) -> tuple[list[Pos], Pos]:
     return [offset(start, tail, steps) for steps in range(LENGTH)], direction
 
 
-def path(start: Pos) -> tuple[list[Pos], Iterator[Pos]]:
+def path(
+    start: Pos, *, on_turn: Callable[[Pos], None] | None = None,
+) -> tuple[list[Pos], Iterator[Pos]]:
     """Return the starting body, head first, and an iterator of new heads."""
     body, direction = initial_body(start)
+    if on_turn is not None:
+        on_turn(direction)
 
     def heads():
         head, heading = start, direction
@@ -80,13 +86,18 @@ def path(start: Pos) -> tuple[list[Pos], Iterator[Pos]]:
                 if d[0] * heading[0] + d[1] * heading[1] == 0
                 and clearance(head, d) >= MIN_RUN
             ])
+            if on_turn is not None:
+                on_turn(heading)
 
     return body, heads()
 
 
 def paced_heads(heads: Iterator[Pos], interval: float,
                 stopping: Callable[[], bool]) -> Iterator[Pos]:
-    for pos in heads:
+    while not stopping():
+        pos = next(heads, None)
+        if pos is None:
+            return
         deadline = time.monotonic() + interval
         while not stopping() and (remaining := deadline - time.monotonic()) > 0:
             time.sleep(min(remaining, 0.1))
@@ -97,12 +108,16 @@ def paced_heads(heads: Iterator[Pos], interval: float,
 
 def manual_heads(head: Pos, direction: Pos, interval: float,
                  stopping: Callable[[], bool],
-                 steer: Callable[[float], Pos | None]) -> Iterator[Pos]:
+                 steer: Callable[[float], Pos | None],
+                 on_turn: Callable[[Pos], None]) -> Iterator[Pos]:
     deadline = time.monotonic() + interval
     while not stopping():
         remaining = max(0, deadline - time.monotonic())
         timeout = min(remaining, 0.1) if clearance(head, direction) else 0.1
-        direction = steer(timeout) or direction
+        turn = steer(timeout)
+        if turn is not None and turn != direction:
+            direction = turn
+            on_turn(direction)
         if not stopping() and time.monotonic() >= deadline and clearance(head, direction):
             head = offset(head, direction)
             yield head
@@ -138,6 +153,32 @@ def arrow_keys(fd: int) -> Iterator[Callable[[float], Pos | None]]:
         yield steer
     finally:
         termios.tcsetattr(fd, termios.TCSAFLUSH, settings)
+
+
+@contextmanager
+def status_output(
+    stream: TextIO, *, manual: bool, destructive: bool,
+) -> Iterator[Callable[[Pos, Pos], None]]:
+    steering = "manual" if manual else "auto"
+    painting = "destructive" if destructive else "restore"
+    mode_line = f"Mode  {steering} | {painting}"
+    live = stream.isatty()
+    last_line = None
+
+    def report(head: Pos, direction: Pos) -> None:
+        nonlocal last_line
+        line = f"Direction  {DIRECTION_NAMES[direction]} | Head  {head[0]},{head[1]}"
+        if live:
+            prefix = f"{mode_line}\n" if last_line is None else "\r\x1b[2K"
+            stream.write(prefix + line)
+            stream.flush()
+        last_line = line
+
+    try:
+        yield report
+    finally:
+        if last_line is not None:
+            print("" if live else f"{mode_line}\n{last_line}", file=stream, flush=True)
 
 
 @dataclass(frozen=True)
@@ -395,14 +436,24 @@ class Worm:
 
     def run(self, start: Pos, paint: Color | None, interval: float,
             stopping: Callable[[], bool], *,
-            steer: Callable[[float], Pos | None] | None = None) -> None:
+            steer: Callable[[float], Pos | None] | None = None,
+            report: Callable[[Pos, Pos], None] | None = None) -> None:
+        head = start
+        direction: Pos | None = None
+
+        def face(heading: Pos) -> None:
+            nonlocal direction
+            direction = heading
+            if report is not None:
+                report(head, heading)
+
         if steer is None:
-            body, heads = path(start)
+            body, heads = path(start, on_turn=face)
             heads = paced_heads(heads, interval, stopping)
         else:
-            body, direction = initial_body(start)
-            heads = manual_heads(start, direction, interval, stopping, steer)
-        head = start
+            body, heading = initial_body(start)
+            face(heading)
+            heads = manual_heads(start, heading, interval, stopping, steer, face)
         try:
             for pos in body:
                 if stopping():
@@ -413,6 +464,8 @@ class Worm:
             for pos in heads:
                 self.step(pos)
                 head = pos
+                if report is not None and direction is not None:
+                    report(head, direction)
         finally:
             failures = []
             for origin in list(self.originals):
@@ -463,9 +516,11 @@ def main(argv: list[str] | None = None) -> int:
     }
     try:
         controls = arrow_keys(sys.stdin.fileno()) if args.manual else nullcontext()
-        with controls as steer:
+        with controls as steer, status_output(
+            sys.stdout, manual=args.manual, destructive=args.destructive,
+        ) as report:
             Worm(board, destructive=args.destructive).run(
-                frame.cursor, frame.paint, interval, lambda: stopping, steer=steer,
+                frame.cursor, frame.paint, interval, lambda: stopping, steer=steer, report=report,
             )
     finally:
         for signum, handler in previous_handlers.items():

@@ -87,6 +87,9 @@ With `--manual`, use the arrow keys in the terminal running `worm.py` to steer.
 The worm starts moving on its own and keeps going in the current direction until
 it reaches the edge. It waits there until you steer it back into the canvas.
 
+The terminal shows the active modes above the worm's direction and head
+coordinates. The direction and coordinates update in place.
+
 ## Tests
 
 ```

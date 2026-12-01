@@ -1,10 +1,13 @@
+from io import StringIO
 import itertools
 import random
 import unittest
 from unittest.mock import Mock, call, patch
 
 from artboard_print import CANVAS, Cell
-from worm import LENGTH, LIGHT, TRAIL, Screen, Worm, WormBoard, negative, path
+from worm import (
+    LENGTH, LIGHT, MIN_RUN, TRAIL, Screen, Worm, WormBoard, negative, path, status_output,
+)
 
 
 class PathTests(unittest.TestCase):
@@ -64,6 +67,25 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(board.read((7, 9)), ((7, 9), glyph))
 
 
+class StatusTests(unittest.TestCase):
+    def test_terminal_updates_the_second_line_in_place(self):
+        stream = StringIO()
+        with patch.object(stream, "isatty", return_value=True):
+            with status_output(stream, manual=True, destructive=True) as report:
+                report((12, 4), (1, 0))
+                report((12, 3), (0, -1))
+        self.assertEqual(stream.getvalue(),
+                         "Mode  manual | destructive\nDirection  right | Head  12,4"
+                         "\r\x1b[2KDirection  up | Head  12,3\n")
+
+    def test_redirected_output_prints_the_final_status(self):
+        stream = StringIO()
+        with status_output(stream, manual=False, destructive=False) as report:
+            report((12, 4), (1, 0))
+            report((13, 4), (1, 0))
+        self.assertEqual(stream.getvalue(), "Mode  auto | restore\nDirection  right | Head  13,4\n")
+
+
 class WormTests(unittest.TestCase):
     def setUp(self):
         self.glyph = Cell("A", (25, 100, 175), 1)
@@ -104,13 +126,33 @@ class WormTests(unittest.TestCase):
         start = (edge - 1, 0)
         body = [(start[0] - i, 0) for i in range(LENGTH)]
         steer = Mock(side_effect=[None, None, (0, -1), None, (0, 1), None])
+        report = Mock()
         with patch("worm.initial_body", return_value=(body, (1, 0))):
-            self.worm.run(start, (5, 6, 7), 0, lambda: steer.call_count == 6, steer=steer)
+            self.worm.run(start, (5, 6, 7), 0, lambda: steer.call_count == 6,
+                          steer=steer, report=report)
 
         self.assertEqual(self.board.go.call_args_list, [call(start), call((edge, 0)), call((edge, 1))])
         self.assertEqual(steer.call_args_list, [call(0), *([call(0.1)] * 4), call(0)])
+        self.assertEqual(report.call_args_list, [
+            call(start, (1, 0)), call((edge, 0), (1, 0)), call((edge, 0), (0, -1)),
+            call((edge, 0), (0, 1)), call((edge, 1), (0, 1)),
+        ])
         self.board.set_paint.assert_called_once_with((edge, 1), (5, 6, 7))
         self.assertFalse(self.worm.originals)
+
+    def test_auto_reports_initial_direction_and_turns(self):
+        report = Mock()
+        with (
+            patch("worm.random.choice", side_effect=lambda choices: choices[0]),
+            patch("worm.random.randint", return_value=MIN_RUN),
+        ):
+            self.worm.run((5, 5), (5, 6, 7), 0,
+                          lambda: self.board.go.call_count == MIN_RUN + 2, report=report)
+
+        self.assertEqual(report.call_args_list, [
+            *(call((5 + i, 5), (1, 0)) for i in range(MIN_RUN + 1)),
+            call((5 + MIN_RUN, 5), (0, 1)), call((5 + MIN_RUN, 6), (0, 1)),
+        ])
 
     def test_destructive_mode_leaves_glyphs_inverted_after_steps_and_cleanup(self):
         self.canvas[(4, 0)] = self.glyph
