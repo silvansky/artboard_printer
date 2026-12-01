@@ -41,6 +41,10 @@ CSI = re.compile(r"\x1b\[([0-?]*)[ -/]*([@-~])")
 SWATCH_TOP = re.compile(r"┌─{6}(?:┬─{6})*┐│$")
 
 
+class FeedbackTimeout(RuntimeError):
+    """The Artboard did not confirm an input before the deadline."""
+
+
 def offset(pos: Pos, direction: Pos, steps: int = 1) -> Pos:
     return pos[0] + direction[0] * steps, pos[1] + direction[1] * steps
 
@@ -197,6 +201,11 @@ class Screen:
     def preview_visible(self) -> bool:
         return self.native_cursor in self.backgrounds
 
+    @property
+    def ready(self) -> bool:
+        return (self.mode == "active" and self.cursor is not None
+                and not self.picker_open and not self.preview_visible)
+
     @classmethod
     def parse(cls, raw: str) -> Screen:
         rows: list[list[Cell | None]] = [[]]
@@ -239,7 +248,7 @@ class Screen:
         picker_open = False
         for row in rows:
             line = cls.text(row)
-            if "Paint color" in line and "─" in line:
+            if "┌ Paint color ─" in line:
                 picker_open = True
             # Info is right-aligned against the outer frame. Canvas text is
             # free-form, so a plain search for "Cursor" can match artwork.
@@ -285,21 +294,19 @@ class WormBoard(Board):
         ).stdout.decode("utf-8")
         return Screen.parse(raw)
 
-    def wait_for(self, condition, message: str) -> Screen:
+    def wait_for(self, condition: Callable[[Screen], bool], message: str) -> Screen:
         deadline = time.monotonic() + 4
         while True:
             frame = self.snapshot()
             if condition(frame):
                 return frame
             if time.monotonic() >= deadline:
-                raise RuntimeError(message)
+                raise FeedbackTimeout(message)
             time.sleep(0.10)
 
     def go(self, target: Pos) -> Screen:
-        frame = self.snapshot()
+        frame = self.editing_frame()
         for _ in range(6):
-            if frame.mode != "active" or frame.cursor is None or frame.picker_open:
-                raise RuntimeError("open the Artboard in active mode with no picker or brush")
             if frame.cursor == target:
                 return frame
             dx, dy = target[0] - frame.cursor[0], target[1] - frame.cursor[1]
@@ -309,37 +316,65 @@ class WormBoard(Board):
                 time.sleep(self.delay)
             # Give a partial move time to settle before calculating a correction.
             try:
-                return self.wait_for(lambda s: s.mode == "active" and s.cursor == target,
+                return self.wait_for(lambda s: s.ready and s.cursor == target,
                                      f"cursor did not reach {target}")
-            except RuntimeError:
-                frame = self.snapshot()
+            except FeedbackTimeout:
+                frame = self.editing_frame()
+        if frame.cursor == target:
+            return frame
         raise RuntimeError(f"could not move cursor to {target}; reached {frame.cursor}")
 
-    def brush(self, keys: str, pos: Pos) -> Screen:
-        self.send(keys)
-        return self.wait_for(lambda s: s.mode == "swatch" and s.cursor == pos,
-                             f"could not arm a brush at {pos}")
+    def editing_frame(self, *, hidden_brush_at: Pos | None = None) -> Screen:
+        """Return a frame ready for editing, recovering from a previous input if needed."""
+        message = "could not return the Artboard to active mode"
 
-    def dismiss(self, pos: Pos) -> None:
-        # Escape safely drops a floating brush without Space's erase action.
-        self.send(ESC)
-        self.wait_for(lambda s: s.mode == "active" and s.cursor == pos,
-                      f"could not dismiss the brush at {pos}")
+        def recoverable(frame: Screen) -> bool:
+            return (frame.picker_open or frame.mode == "swatch"
+                    or (frame.cursor is not None and frame.mode in ("active", "view")))
+
+        frame = self.wait_for(recoverable, message)
+        if frame.ready and frame.cursor == hidden_brush_at and frame.native_cursor is None:
+            self.send(ESC)
+            time.sleep(self.settle)
+            frame = self.wait_for(recoverable, message)
+
+        for _ in range(3):
+            if frame.ready:
+                return frame
+            # A dropped paste can leave Escape to exit edit mode. Confirm
+            # view mode before sending Enter, which moves down in active mode.
+            self.send(ENTER if frame.mode == "view" and not frame.picker_open else ESC)
+            try:
+                return self.wait_for(lambda s: s.ready, message)
+            except FeedbackTimeout:
+                frame = self.wait_for(recoverable, message)
+        if frame.ready:
+            return frame
+        raise FeedbackTimeout(message)
 
     def sample(self, pos: Pos) -> Cell | None:
-        frame = self.go(pos)
-        if frame.native_cursor is not None:
-            if frame.preview_visible:
-                raise RuntimeError(f"a preview obscures the artboard glyph at {pos}")
-            cell = frame.at(frame.native_cursor)
-        else:
+        message = f"could not arm the clipboard brush at {pos}"
+        for attempt in range(3):
+            frame = self.go(pos)
+            if frame.native_cursor is not None:
+                cell = frame.at(frame.native_cursor)
+                break
             # Panels can hide the native cursor and the underlying glyph.
             # Copy the cell into the Artboard's own color-preserving swatch.
-            frame = self.brush("\x03", pos)
+            hidden_brush_at = None
             try:
+                self.send("\x03")
+                frame = self.wait_for(lambda s: s.mode == "swatch" and s.cursor == pos, message)
                 cell = frame.clipboard()
+                break
+            except FeedbackTimeout:
+                # A floating paste hidden by a panel can swallow Ctrl+C.
+                # Clear it before trying the copy again.
+                hidden_brush_at = pos
+                if attempt == 2:
+                    raise
             finally:
-                self.dismiss(pos)
+                self.editing_frame(hidden_brush_at=hidden_brush_at)
         return cell if cell.ch != " " else None
 
     def read(self, pos: Pos) -> tuple[Pos, Cell | None]:
@@ -355,39 +390,32 @@ class WormBoard(Board):
         return (x - (x - left) % 2, y), cell
 
     def set_paint(self, pos: Pos, color: Color) -> None:
-        frame = self.go(pos)
-        if frame.paint == color:
-            return
-        self.send(CTRL_K)
-        try:
-            self.wait_for(lambda s: s.picker_open, "could not open the paint color picker")
-            self.send("%02X%02X%02X" % color + ENTER)
-            self.wait_for(
-                lambda s: s.mode == "active" and s.cursor == pos and s.paint == color
-                and not s.picker_open,
-                f"could not set the paint color at {pos}",
-            )
-        finally:
-            if self.snapshot().picker_open:
-                self.send(ESC)
-                self.wait_for(lambda s: not s.picker_open, "could not close the picker")
+        message = f"could not set the paint color at {pos}"
+        for attempt in range(3):
+            frame = self.go(pos)
+            if frame.paint == color:
+                return
+            try:
+                self.send(CTRL_K)
+                self.wait_for(lambda s: s.picker_open, "could not open the paint color picker")
+                self.send("%02X%02X%02X" % color + ENTER)
+                self.wait_for(lambda s: s.ready and s.cursor == pos and s.paint == color, message)
+                return
+            except FeedbackTimeout:
+                if attempt == 2:
+                    raise
+            finally:
+                self.editing_frame()
 
     def write(self, pos: Pos, cell: Cell) -> None:
         self.set_paint(pos, cell.color)
         # Enter stamps a pasted brush. If the paste is dropped, Enter only
         # moves the cursor. Ctrl+V could stamp an unrelated clipboard swatch.
-        self.send(paste_keys(cell.ch) + ENTER + ESC)
-        time.sleep(self.settle)
-        if self.snapshot().preview_visible:
-            self.send(ESC)
-        frame = self.wait_for(
-            lambda s: (s.mode == "active" and not s.preview_visible) or s.mode == "view",
-            f"could not finish stamping at {pos}",
-        )
-        if frame.mode == "view":
-            # Escape without a brush only exits editing mode.
-            self.send(ENTER)
-            self.wait_for(lambda s: s.mode == "active", "could not resume Artboard editing")
+        try:
+            self.send(paste_keys(cell.ch) + ENTER + ESC)
+            time.sleep(self.settle)
+        finally:
+            self.editing_frame()
 
 
 def negative(cell: Cell | None) -> Cell:
@@ -467,6 +495,7 @@ class Worm:
                 if report is not None and direction is not None:
                     report(head, direction)
         finally:
+            run_error = sys.exc_info()[1]
             failures = []
             for origin in list(self.originals):
                 try:
@@ -474,11 +503,22 @@ class Worm:
                 except (RuntimeError, OSError, subprocess.SubprocessError) as error:
                     failures.append(str(error))
             if failures:
-                raise RuntimeError("could not clean up the worm: " + ", ".join(failures))
-            if paint is not None:
-                self.board.set_paint(head, paint)
+                cleanup_error = f"could not clean up the worm ({len(failures)} cells): "
+                cleanup_error += ", ".join(dict.fromkeys(failures))
             else:
-                self.board.go(head)
+                try:
+                    if paint is not None:
+                        self.board.set_paint(head, paint)
+                    else:
+                        self.board.go(head)
+                except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+                    cleanup_error = f"could not restore the Artboard settings: {error}"
+                else:
+                    cleanup_error = None
+            if cleanup_error is not None:
+                if run_error is not None:
+                    cleanup_error = f"{run_error}\n{cleanup_error}"
+                raise RuntimeError(cleanup_error) from run_error
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -500,7 +540,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--manual requires an interactive terminal")
     board = WormBoard(args.session, delay=0.015)
     frame = board.snapshot()
-    if frame.mode != "active" or frame.cursor is None or frame.picker_open:
+    if not frame.ready:
         raise RuntimeError("open the Artboard in active mode with no picker or brush")
     if not (0 <= frame.cursor[0] < CANVAS[0] and 0 <= frame.cursor[1] < CANVAS[1]):
         raise RuntimeError(f"artboard cursor is out of bounds: {frame.cursor}")

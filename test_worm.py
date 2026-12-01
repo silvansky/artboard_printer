@@ -1,10 +1,11 @@
+from dataclasses import replace
 from io import StringIO
 import itertools
 import random
 import unittest
 from unittest.mock import Mock, call, patch
 
-from artboard_print import CANVAS, Cell
+from artboard_print import CANVAS, CTRL_K, ENTER, ESC, RIGHT, Cell, paste_keys
 from worm import (
     LENGTH, LIGHT, MIN_RUN, TRAIL, Screen, Worm, WormBoard, negative, path, status_output,
 )
@@ -65,6 +66,86 @@ class ScreenTests(unittest.TestCase):
         board.sample = lambda pos: glyph if pos[0] in (5, 6, 7, 8) else None
         self.assertEqual(board.read((6, 9)), ((5, 9), glyph))
         self.assertEqual(board.read((7, 9)), ((7, 9), glyph))
+
+    def test_artwork_text_does_not_look_like_the_paint_picker(self):
+        screen = Screen.parse("│─ Paint color ─│\n│Mode active││\n│Cursor 4,5││")
+        self.assertTrue(screen.ready)
+        picker = Screen.parse("│ ┌ Paint color ─────┐│\n│Mode active││\n│Cursor 4,5││")
+        self.assertTrue(picker.picker_open)
+        self.assertFalse(picker.ready)
+
+
+class WormBoardTests(unittest.TestCase):
+    def setUp(self):
+        self.board = WormBoard("session", delay=0, settle=0)
+        self.board.snapshot = Mock()
+        self.board.send = Mock()
+        self.pos = (4, 5)
+        self.active = Screen([], self.pos, "active", (1, 2, 3), None, False, set())
+        for timer in (patch("worm.time.sleep"),
+                      patch("worm.time.monotonic", side_effect=itertools.count(step=5))):
+            timer.start()
+            self.addCleanup(timer.stop)
+
+    def test_move_waits_for_artboard_info_to_return(self):
+        self.board.snapshot.side_effect = [
+            replace(self.active, cursor=None, mode=None), self.active,
+        ]
+        with patch("worm.time.monotonic", side_effect=itertools.count(step=0.1)):
+            self.assertEqual(self.board.go(self.pos), self.active)
+        self.board.send.assert_not_called()
+
+    def test_move_resumes_editing_before_sending_arrows(self):
+        start = replace(self.active, cursor=(3, 5))
+        view = replace(start, mode="view")
+        self.board.snapshot.side_effect = [view, view, start, self.active]
+        with patch("worm.time.monotonic", side_effect=itertools.count(step=0.1)):
+            self.assertEqual(self.board.go(self.pos), self.active)
+        self.assertEqual(self.board.send.call_args_list, [call(ENTER), call(RIGHT)])
+
+    def test_stamp_recovers_when_paste_and_first_enter_into_edit_mode_drop(self):
+        self.board.set_paint = Mock()
+        view = replace(self.active, mode="view")
+        self.board.snapshot.side_effect = [view, view, view, self.active]
+        self.board.write(self.pos, LIGHT)
+        self.assertEqual(self.board.send.call_args_list, [
+            call(paste_keys(LIGHT.ch) + ENTER + ESC), call(ENTER), call(ENTER),
+        ])
+
+    def test_hidden_paste_is_cleared_if_it_blocks_clipboard_sampling(self):
+        swatch = Screen.parse(
+            "\x1b[?25l┌─────────┐\n"
+            "│ ┌──────┐│\n"
+            "│ │\x1b[38;2;11;22;33mA\x1b[m     ││\n"
+            "│ │    CB││\n"
+            "│ └──────┘│\n"
+            "└─────────┘"
+        )
+        swatch = replace(swatch, mode="swatch", cursor=self.pos)
+        self.board.snapshot.side_effect = [
+            self.active, self.active,  # The hidden paste swallows the copy.
+            self.active, self.active,  # Escape dismisses the hidden paste.
+            self.active, swatch,       # Copy now exposes the underlying cell.
+            swatch, swatch, swatch, self.active,  # The first swatch dismissal is dropped.
+        ]
+        self.assertEqual(self.board.sample(self.pos), Cell("A", (11, 22, 33), 1))
+        self.assertEqual(self.board.send.call_args_list, [
+            call("\x03"), call(ESC), call("\x03"), call(ESC), call(ESC),
+        ])
+
+    def test_picker_retries_after_dropped_apply_and_dismiss_keys(self):
+        picker = replace(self.active, picker_open=True)
+        color = (15, 16, 17)
+        painted = replace(self.active, paint=color)
+        self.board.snapshot.side_effect = [
+            self.active, picker, picker, picker, picker, picker, self.active,
+            self.active, picker, painted, painted,
+        ]
+        self.board.set_paint(self.pos, color)
+        self.assertEqual(self.board.send.call_args_list, [
+            call(CTRL_K), call("0F1011" + ENTER), call(ESC), call(ESC),
+            call(CTRL_K), call("0F1011" + ENTER),
+        ])
 
 
 class StatusTests(unittest.TestCase):
@@ -187,6 +268,20 @@ class WormTests(unittest.TestCase):
         })
         self.assertFalse(self.worm.originals)
         self.board.set_paint.assert_called_once_with((0, 0), (5, 6, 7))
+
+    def test_cleanup_reports_the_original_failure_and_groups_repeated_errors(self):
+        self.worm.enter((0, 0))
+        self.worm.enter((1, 0))
+        self.board.read.side_effect = RuntimeError("could not finish the stamp")
+        self.board.sample.side_effect = RuntimeError("Artboard is unavailable")
+        with patch("worm.path", return_value=([(2, 0)], iter(()))):
+            with self.assertRaises(RuntimeError) as raised:
+                self.worm.run((2, 0), None, 0, lambda: False)
+        self.assertEqual(
+            str(raised.exception),
+            "could not finish the stamp\ncould not clean up the worm (2 cells): Artboard is unavailable",
+        )
+        self.assertEqual(self.board.sample.call_args_list[-2:], [call((0, 0)), call((1, 0))])
 
 
 if __name__ == "__main__":
