@@ -5,15 +5,20 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 import math
+import os
 import random
 import re
+from select import select
 import signal
 import subprocess
 import sys
+import termios
 import time
+import tty
 import unicodedata
 
 from artboard_print import (
@@ -27,6 +32,8 @@ MAX_RUN = 12
 LIGHT = Cell(BLOCK, (192, 192, 192), 1)
 TRAIL = Cell(BLOCK, (80, 80, 80), 1)
 DIRECTIONS = ((1, 0), (-1, 0), (0, 1), (0, -1))
+ARROW = re.compile(rb"\x1b(?:\[|O)([ABCD])")
+ARROW_DIRECTIONS = {b"A": (0, -1), b"B": (0, 1), b"C": (1, 0), b"D": (-1, 0)}
 OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 CSI = re.compile(r"\x1b\[([0-?]*)[ -/]*([@-~])")
 SWATCH_TOP = re.compile(r"┌─{6}(?:┬─{6})*┐│$")
@@ -44,8 +51,8 @@ def clearance(pos: Pos, direction: Pos) -> int:
     return CANVAS[1] - 1 - y if dy > 0 else y
 
 
-def path(start: Pos):
-    """Return the starting body, head first, and an iterator of new heads."""
+def initial_body(start: Pos) -> tuple[list[Pos], Pos]:
+    """Return the starting body, head first, and its direction of travel."""
     direction = random.choice([d for d in DIRECTIONS if clearance(start, d) >= MIN_RUN])
     backwards = (-direction[0], -direction[1])
     tail = backwards
@@ -54,7 +61,12 @@ def path(start: Pos):
             d for d in DIRECTIONS
             if d != direction and clearance(start, d) >= LENGTH - 1
         ])
-    body = [offset(start, tail, steps) for steps in range(LENGTH)]
+    return [offset(start, tail, steps) for steps in range(LENGTH)], direction
+
+
+def path(start: Pos) -> tuple[list[Pos], Iterator[Pos]]:
+    """Return the starting body, head first, and an iterator of new heads."""
+    body, direction = initial_body(start)
 
     def heads():
         head, heading = start, direction
@@ -70,6 +82,62 @@ def path(start: Pos):
             ])
 
     return body, heads()
+
+
+def paced_heads(heads: Iterator[Pos], interval: float,
+                stopping: Callable[[], bool]) -> Iterator[Pos]:
+    for pos in heads:
+        deadline = time.monotonic() + interval
+        while not stopping() and (remaining := deadline - time.monotonic()) > 0:
+            time.sleep(min(remaining, 0.1))
+        if stopping():
+            return
+        yield pos
+
+
+def manual_heads(head: Pos, direction: Pos, interval: float,
+                 stopping: Callable[[], bool],
+                 steer: Callable[[float], Pos | None]) -> Iterator[Pos]:
+    deadline = time.monotonic() + interval
+    while not stopping():
+        remaining = max(0, deadline - time.monotonic())
+        timeout = min(remaining, 0.1) if clearance(head, direction) else 0.1
+        direction = steer(timeout) or direction
+        if not stopping() and time.monotonic() >= deadline and clearance(head, direction):
+            head = offset(head, direction)
+            yield head
+            deadline = time.monotonic() + interval
+
+
+@contextmanager
+def arrow_keys(fd: int) -> Iterator[Callable[[float], Pos | None]]:
+    settings = termios.tcgetattr(fd)
+    pending = b""
+
+    def steer(timeout: float) -> Pos | None:
+        nonlocal pending
+        if not select([fd], [], [], timeout)[0]:
+            return None
+        data = os.read(fd, 4096)
+        if not data:
+            raise RuntimeError("the manual control terminal was closed")
+        data = pending + data
+        direction = None
+        for match in ARROW.finditer(data):
+            direction = ARROW_DIRECTIONS[match[1]]
+        if data.endswith((b"\x1b[", b"\x1bO")):
+            pending = data[-2:]
+        elif data.endswith(b"\x1b"):
+            pending = data[-1:]
+        else:
+            pending = b""
+        return direction
+
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        yield steer
+    finally:
+        termios.tcsetattr(fd, termios.TCSAFLUSH, settings)
 
 
 @dataclass(frozen=True)
@@ -288,8 +356,9 @@ def negative(cell: Cell | None) -> Cell:
 
 
 class Worm:
-    def __init__(self, board: WormBoard):
+    def __init__(self, board: WormBoard, *, destructive: bool = False):
         self.board = board
+        self.destructive = destructive
         self.body: deque[tuple[Pos, Pos]] = deque()
         self.originals: dict[Pos, Cell | None] = {}
 
@@ -313,7 +382,7 @@ class Worm:
     def restore(self, origin: Pos) -> None:
         original = self.originals[origin]
         painted = negative(original)
-        if self.board.sample(origin) == painted:
+        if (original is None or not self.destructive) and self.board.sample(origin) == painted:
             self.paint(origin, painted, original or TRAIL)
         del self.originals[origin]
 
@@ -325,8 +394,14 @@ class Worm:
         self.board.go(pos)
 
     def run(self, start: Pos, paint: Color | None, interval: float,
-            stopping: Callable[[], bool]) -> None:
-        body, heads = path(start)
+            stopping: Callable[[], bool], *,
+            steer: Callable[[float], Pos | None] | None = None) -> None:
+        if steer is None:
+            body, heads = path(start)
+            heads = paced_heads(heads, interval, stopping)
+        else:
+            body, direction = initial_body(start)
+            heads = manual_heads(start, direction, interval, stopping, steer)
         head = start
         try:
             for pos in body:
@@ -336,11 +411,6 @@ class Worm:
             self.body.reverse()
             self.board.go(head)
             for pos in heads:
-                deadline = time.monotonic() + interval
-                while not stopping() and (remaining := deadline - time.monotonic()) > 0:
-                    time.sleep(min(remaining, 0.1))
-                if stopping():
-                    break
                 self.step(pos)
                 head = pos
         finally:
@@ -363,12 +433,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("session", help="zmx session running ssh late.sh in active Artboard mode")
     parser.add_argument("--speed", type=float, default=2.0,
                         help="steps per second before artboard feedback time (default: 2)")
+    parser.add_argument("--destructive", action="store_true",
+                        help="leave existing glyphs inverted as the worm moves on or stops")
+    parser.add_argument("--manual", action="store_true",
+                        help="steer with arrow keys and wait at canvas edges")
     args = parser.parse_args(argv)
     if not math.isfinite(args.speed) or args.speed <= 0:
         parser.error("--speed must be a positive, finite number")
     interval = 1 / args.speed
     if not math.isfinite(interval):
         parser.error("--speed is too small")
+    if args.manual and not sys.stdin.isatty():
+        parser.error("--manual requires an interactive terminal")
     board = WormBoard(args.session, delay=0.015)
     frame = board.snapshot()
     if frame.mode != "active" or frame.cursor is None or frame.picker_open:
@@ -386,7 +462,11 @@ def main(argv: list[str] | None = None) -> int:
         for signum in (signal.SIGINT, signal.SIGTERM)
     }
     try:
-        Worm(board).run(frame.cursor, frame.paint, interval, lambda: stopping)
+        controls = arrow_keys(sys.stdin.fileno()) if args.manual else nullcontext()
+        with controls as steer:
+            Worm(board, destructive=args.destructive).run(
+                frame.cursor, frame.paint, interval, lambda: stopping, steer=steer,
+            )
     finally:
         for signum, handler in previous_handlers.items():
             signal.signal(signum, handler)

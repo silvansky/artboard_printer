@@ -1,7 +1,7 @@
 import itertools
 import random
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from artboard_print import CANVAS, Cell
 from worm import LENGTH, LIGHT, TRAIL, Screen, Worm, WormBoard, negative, path
@@ -98,6 +98,34 @@ class WormTests(unittest.TestCase):
         self.assertEqual(self.canvas[(0, 0)], negative(glyph))
         self.worm.step((6, 0))
         self.assertEqual(self.canvas[(0, 0)], glyph)
+
+    def test_manual_worm_waits_at_an_edge_until_steered_into_the_canvas(self):
+        edge = CANVAS[0] - 1
+        start = (edge - 1, 0)
+        body = [(start[0] - i, 0) for i in range(LENGTH)]
+        steer = Mock(side_effect=[None, None, (0, -1), None, (0, 1), None])
+        with patch("worm.initial_body", return_value=(body, (1, 0))):
+            self.worm.run(start, (5, 6, 7), 0, lambda: steer.call_count == 6, steer=steer)
+
+        self.assertEqual(self.board.go.call_args_list, [call(start), call((edge, 0)), call((edge, 1))])
+        self.assertEqual(steer.call_args_list, [call(0), *([call(0.1)] * 4), call(0)])
+        self.board.set_paint.assert_called_once_with((edge, 1), (5, 6, 7))
+        self.assertFalse(self.worm.originals)
+
+    def test_destructive_mode_leaves_glyphs_inverted_after_steps_and_cleanup(self):
+        self.canvas[(4, 0)] = self.glyph
+        worm = Worm(self.board, destructive=True)
+        body = [(x, 0) for x in range(LENGTH - 1, -1, -1)]
+        with patch("worm.path", return_value=(body, iter([(5, 0), (6, 0)]))):
+            worm.run((4, 0), (5, 6, 7), 0, lambda: False)
+
+        inverted = negative(self.glyph)
+        self.assertEqual(self.canvas, {
+            (0, 0): inverted, (1, 0): TRAIL, (2, 0): TRAIL, (3, 0): TRAIL,
+            (4, 0): inverted, (5, 0): TRAIL, (6, 0): TRAIL,
+        })
+        self.assertFalse(worm.originals)
+        self.board.set_paint.assert_called_once_with((6, 0), (5, 6, 7))
 
     def test_cleanup_restores_art_and_preserves_a_concurrent_change(self):
         changed = Cell("B", (10, 20, 30), 1)

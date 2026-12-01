@@ -66,7 +66,7 @@ checks for more work per repair.
 ## Artboard worm
 
 ```sh
-python3 worm.py <zmx-session> [--speed 2]
+python3 worm.py <zmx-session> [--speed 2] [--destructive] [--manual]
 ```
 
 Open the Artboard in active mode with the ownership overlay, pickers, and
@@ -76,10 +76,16 @@ inside the canvas. It inverts the colors of existing glyphs and restores them
 as it passes. Empty cells turn light gray under the worm and dark gray behind it.
 
 `--speed` sets the step rate before terminal feedback time is added. Lower values
-give the worm a longer pause between steps. Press Ctrl+C in the terminal running
-`worm.py` to restore the cells still under the worm. Repainting can change the
-Artboard's ownership attribution for a glyph. Reading a cell obscured by a
-panel uses the editor's clipboard swatch and may rotate unpinned swatches.
+give the worm a longer pause between steps. By default, Ctrl+C also restores the
+glyphs still under the worm. With `--destructive`, existing glyphs keep their
+inverted colors when the worm passes or stops. Empty cells still become dark
+gray trail blocks. Repainting can change the Artboard's ownership attribution
+for a glyph. Reading a cell obscured by a panel uses the editor's clipboard
+swatch and may rotate unpinned swatches.
+
+With `--manual`, use the arrow keys in the terminal running `worm.py` to steer.
+The worm starts moving on its own and keeps going in the current direction until
+it reaches the edge. It waits there until you steer it back into the canvas.
 
 ## Tests
 
