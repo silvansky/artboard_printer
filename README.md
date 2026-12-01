@@ -63,8 +63,26 @@ round-trip, not the keystrokes, is the cost. `--reuse-color --group` cut that
 sharply on art with flat colour areas, and a larger `--chunk` trades fewer
 checks for more work per repair.
 
+## Artboard worm
+
+```sh
+python3 worm.py <zmx-session> [--speed 2]
+```
+
+Open the Artboard in active mode with the ownership overlay, pickers, and
+brushes closed. The five-cell worm starts with its head at the current cursor
+and moves in straight runs of 5–12 cells, choosing a random turn that fits
+inside the canvas. It inverts the colors of existing glyphs and restores them
+as it passes. Empty cells turn light gray under the worm and dark gray behind it.
+
+`--speed` sets the step rate before terminal feedback time is added. Lower values
+give the worm a longer pause between steps. Press Ctrl+C in the terminal running
+`worm.py` to restore the cells still under the worm. Repainting can change the
+Artboard's ownership attribution for a glyph. Reading a cell obscured by a
+panel uses the editor's clipboard swatch and may rotate unpinned swatches.
+
 ## Tests
 
 ```
-python3 -m unittest -q test_artboard_print
+python3 -m unittest -q
 ```
