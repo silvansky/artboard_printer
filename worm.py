@@ -409,10 +409,14 @@ class WormBoard(Board):
 
     def write(self, pos: Pos, cell: Cell) -> None:
         self.set_paint(pos, cell.color)
-        # Enter stamps a pasted brush. If the paste is dropped, Enter only
-        # moves the cursor. Ctrl+V could stamp an unrelated clipboard swatch.
+        # Give the editor time to arm the pasted brush and stamp it before
+        # dismissing it. Enter only moves the cursor if the paste is dropped.
         try:
-            self.send(paste_keys(cell.ch) + ENTER + ESC)
+            self.send(paste_keys(cell.ch))
+            time.sleep(self.delay)
+            self.send(ENTER)
+            time.sleep(self.delay)
+            self.send(ESC)
             time.sleep(self.settle)
         finally:
             self.editing_frame()
@@ -441,12 +445,18 @@ class Worm:
     def paint(self, pos: Pos, before: Cell | None, cell: Cell) -> None:
         for _ in range(3):
             self.board.write(pos, cell)
-            actual = self.board.sample(pos)
-            if actual == cell:
-                return
-            if actual != before:
-                raise RuntimeError(f"artboard cell changed while painting at {pos}")
-        raise RuntimeError(f"could not verify the paint at {pos}")
+            # The editor can report active mode before the new glyph is visible.
+            deadline = time.monotonic() + 1
+            while True:
+                actual = self.board.sample(pos)
+                if actual == cell:
+                    return
+                if actual != before:
+                    raise RuntimeError(f"artboard cell changed while painting at {pos}")
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.10)
+        raise RuntimeError(f"could not verify the paint at {pos}; expected {cell!r}, saw {actual!r}")
 
     def restore(self, origin: Pos) -> None:
         original = self.originals[origin]

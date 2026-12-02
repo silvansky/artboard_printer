@@ -109,7 +109,7 @@ class WormBoardTests(unittest.TestCase):
         self.board.snapshot.side_effect = [view, view, view, self.active]
         self.board.write(self.pos, LIGHT)
         self.assertEqual(self.board.send.call_args_list, [
-            call(paste_keys(LIGHT.ch) + ENTER + ESC), call(ENTER), call(ENTER),
+            call(paste_keys(LIGHT.ch)), call(ENTER), call(ESC), call(ENTER), call(ENTER),
         ])
 
     def test_hidden_paste_is_cleared_if_it_blocks_clipboard_sampling(self):
@@ -249,6 +249,20 @@ class WormTests(unittest.TestCase):
         })
         self.assertFalse(worm.originals)
         self.board.set_paint.assert_called_once_with((6, 0), (5, 6, 7))
+
+    def test_tail_waits_for_delayed_trail_before_resending_the_stamp(self):
+        pos = (116, 85)
+        worm = Worm(self.board, destructive=True)
+        worm.enter(pos)
+        self.board.write.reset_mock()
+        self.board.sample.side_effect = [LIGHT, LIGHT, LIGHT, LIGHT, TRAIL]
+        with patch("worm.time.sleep"), patch(
+            "worm.time.monotonic", side_effect=itertools.count(step=0.1),
+        ):
+            worm.restore(pos)
+
+        self.board.write.assert_called_once_with(pos, TRAIL)
+        self.assertNotIn(pos, worm.originals)
 
     def test_cleanup_restores_art_and_preserves_a_concurrent_change(self):
         changed = Cell("B", (10, 20, 30), 1)
